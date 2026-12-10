@@ -1,0 +1,243 @@
+@page "/ingestion"
+@inject SmartXApiClient Api
+@inject SessionState State
+
+<h1>Sensor Data Ingestion &amp; Telemetry</h1>
+
+<div class="panel">
+    <h2>Register a Sensor</h2>
+    <EditForm Model="@newSensor" OnValidSubmit="RegisterAsync">
+        <div class="form-grid">
+            <div>
+                <label>Device MAC Address</label>
+                <input @bind="newSensor.MacAddress" placeholder="AA:BB:CC:11:22:33" />
+            </div>
+            <div>
+                <label>Deployment Location (Zone / Room / Node)</label>
+                <input @bind="newSensor.Location" placeholder="Greenhouse / Zone 1 / Node 07" />
+            </div>
+            <div>
+                <label>Sensor Category</label>
+                <select @bind="newSensor.Category">
+                    <option value="@SensorCategory.Environmental">Environmental</option>
+                    <option value="@SensorCategory.PowerConsumption">Power Consumption</option>
+                    <option value="@SensorCategory.Actuator">Actuator</option>
+                </select>
+            </div>
+        </div>
+        <div style="margin-top:16px;">
+            <button type="submit" disabled="@isRegistering">@(isRegistering ? "Registering…" : "Register Sensor")</button>
+        </div>
+    </EditForm>
+    @if (!string.IsNullOrEmpty(statusMessage))
+    {
+        <p style="color:var(--accent); margin-top:10px;">@statusMessage</p>
+    }
+</div>
+
+<div class="panel">
+    <h2>Registered Sensors</h2>
+    @if (sensors is null)
+    {
+        <p>Loading…</p>
+    }
+    else if (sensors.Count == 0)
+    {
+        <p style="color:var(--muted);">No sensors registered yet.</p>
+    }
+    else
+    {
+        <table>
+            <thead>
+                <tr><th>ID</th><th>MAC</th><th>Location</th><th>Category</th><th>Attachments</th><th>Actions</th></tr>
+            </thead>
+            <tbody>
+                @foreach (var s in sensors)
+                {
+                    <tr>
+                        <td>@s.Id</td>
+                        <td>@s.MacAddress</td>
+                        <td>@s.Location</td>
+                        <td><span class="badge @CategoryClass(s.Category)">@s.Category</span></td>
+                        <td>@s.Attachments.Count file(s)</td>
+                        <td>
+                            <button class="secondary" @onclick="() => SimulateBatchAsync(s.Id)">Simulate Batch</button>
+                            <button class="secondary" @onclick="() => selectedSensorForUpload = s.Id">Attach File</button>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    }
+</div>
+
+@if (selectedSensorForUpload is not null)
+{
+    <div class="panel">
+        <h2>Attach Config / Log / Photo — Sensor @selectedSensorForUpload</h2>
+        <p style="color:var(--muted); font-size:.8rem;">Accepted: config (.json .cfg .ini .yaml), logs (.log .txt .csv) and photos (.jpg .png .webp), max 15 MB.</p>
+        <InputFile OnChange="OnFileSelected" />
+        @if (uploadStatus is not null)
+        {
+            <p style="color:var(--accent); margin-top:10px;">@uploadStatus</p>
+        }
+
+        @{
+            var selected = sensors?.FirstOrDefault(x => x.Id == selectedSensorForUpload);
+        }
+        @if (selected is not null && selected.Attachments.Count > 0)
+        {
+            <table>
+                <thead><tr><th>File</th><th>Type</th><th>Size</th><th>Uploaded</th><th></th></tr></thead>
+                <tbody>
+                    @foreach (var a in selected.Attachments)
+                    {
+                        <tr>
+                            <td>@a.FileName</td>
+                            <td>@a.Classification</td>
+                            <td>@a.SizeBytes bytes</td>
+                            <td>@a.UploadedAt.ToLocalTime().ToString("HH:mm:ss")</td>
+                            <td><a href="@Api.GetDownloadUrl(selected.Id, a.Id)" target="_blank">Download (decrypted)</a></td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        }
+    </div>
+}
+
+<div class="panel">
+    <h2>Deployment Tree Check</h2>
+    <p style="color:var(--muted); font-size:.88rem;">
+    Checks that the Facility → Zone → Sub-Zone → Device tree is fully configured before a sensor goes live.
+    </p>
+    <button @onclick="ValidateDeploymentAsync">Run Recursive Validation</button>
+    @if (validationResult is not null)
+    {
+        <div style="margin-top:14px;">
+            <p>Result: <strong style="color:@(validationResult.IsValid ? "var(--accent)" : "var(--danger)")">@(validationResult.IsValid ? "VALID" : "INVALID")</strong>
+               (deepest level reached: @validationResult.MaxDepthReached)</p>
+            @if (validationResult.Errors.Count > 0)
+            {
+                <ul>
+                    @foreach (var err in validationResult.Errors)
+                    {
+                        <li style="color:var(--warn);">@err</li>
+                    }
+                </ul>
+            }
+        </div>
+    }
+</div>
+
+@code {
+    // these live in SessionState so they survive switching to another page and back
+    private SensorDraft newSensor => State.Draft;
+    private List<SensorProfile>? sensors { get => State.IngestionSensors; set => State.IngestionSensors = value; }
+    private string? statusMessage { get => State.IngestionStatus; set => State.IngestionStatus = value; }
+    private string? selectedSensorForUpload { get => State.UploadSensorId; set => State.UploadSensorId = value; }
+    private string? uploadStatus { get => State.UploadStatus; set => State.UploadStatus = value; }
+    private bool isRegistering;
+    private DeploymentValidationResult? validationResult;
+    private readonly Random rng = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        await RefreshSensorsAsync();
+    }
+
+    private async Task RefreshSensorsAsync()
+    {
+        sensors = await Api.GetSensorsAsync();
+    }
+
+    private async Task RegisterAsync()
+    {
+        isRegistering = true;
+        try
+        {
+            var request = new RegisterSensorRequest(newSensor.MacAddress, newSensor.Location, newSensor.Category);
+            var created = await Api.RegisterSensorAsync(request);
+            statusMessage = created is null ? "Registration failed." : $"Registered sensor {created.Id}.";
+            newSensor.MacAddress = "";
+            newSensor.Location = "";
+            await RefreshSensorsAsync();
+        }
+        catch (Exception ex)
+        {
+            statusMessage = $"Error: {ex.Message}";
+        }
+        finally
+        {
+            isRegistering = false;
+        }
+    }
+
+    private async Task SimulateBatchAsync(string sensorId)
+    {
+        var batch = Enumerable.Range(0, rng.Next(4, 9))
+            .Select(_ => Math.Round(40 + rng.NextDouble() * 60, 2))
+            .ToArray();
+        await Api.IngestBatchAsync(sensorId, batch, TelemetryUnit.None);
+        statusMessage = $"Pushed a {batch.Length}-sample batch to {sensorId}.";
+    }
+
+    private async Task OnFileSelected(InputFileChangeEventArgs e)
+    {
+        if (selectedSensorForUpload is null) return;
+
+        var file = e.File;
+        using var content = new MultipartFormDataContent();
+        using var stream = file.OpenReadStream(maxAllowedSize: 15 * 1024 * 1024);
+        using var streamContent = new StreamContent(stream);
+        content.Add(streamContent, "file", file.Name);
+
+        uploadStatus = "Uploading & encrypting…";
+        try
+        {
+            var attachment = await Api.UploadAttachmentAsync(selectedSensorForUpload, content);
+            uploadStatus = attachment is null ? "Upload failed." : $"Attached '{attachment.FileName}' as {attachment.Classification} ({attachment.SizeBytes} bytes, encrypted={attachment.Encrypted}).";
+            await RefreshSensorsAsync();
+        }
+        catch (Exception ex)
+        {
+            uploadStatus = $"Upload error: {ex.Message}";
+        }
+    }
+
+    private async Task ValidateDeploymentAsync()
+    {
+        var tree = new DeploymentNode
+        {
+            Name = "Facility A",
+            Children = new List<DeploymentNode>
+            {
+                new DeploymentNode
+                {
+                    Name = "Zone 1",
+                    Children = new List<DeploymentNode>
+                    {
+                        new DeploymentNode
+                        {
+                            Name = "Sub-Zone B",
+                            Children = new List<DeploymentNode>
+                            {
+                                new DeploymentNode { Name = "Node 03", DeviceMac = "AA:BB:CC:00:00:03" }
+                            }
+                        },
+                        new DeploymentNode { Name = "Node 05", DeviceMac = "AA:BB:CC:00:00:05" }
+                    }
+                }
+            }
+        };
+
+        validationResult = await Api.ValidateDeploymentAsync(tree);
+    }
+
+    private static string CategoryClass(SensorCategory category) => category switch
+    {
+        SensorCategory.Environmental => "env",
+        SensorCategory.PowerConsumption => "power",
+        _ => "actuator"
+    };
+}

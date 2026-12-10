@@ -1,0 +1,18 @@
+@inherits LayoutComponentBase
+
+<div class="app-shell">
+    <header class="topbar">
+        <a href="/" class="brand">Smart-X <span>IoT Mesh Gateway</span></a>
+        <nav>
+            <NavLink href="" Match="NavLinkMatch.All">Home</NavLink>
+            <NavLink href="ingestion">Telemetry Ingestion</NavLink>
+            <NavLink href="stream">Command Stream</NavLink>
+            <NavLink href="topology">Network Topology <span class="nav-soon">final PoE</span></NavLink>
+            <NavLink href="dashboard">Engagement Dashboard</NavLink>
+        </nav>
+    </header>
+
+    <main class="content">
+        @Body
+    </main>
+</div>

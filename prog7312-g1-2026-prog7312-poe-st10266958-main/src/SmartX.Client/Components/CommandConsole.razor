@@ -1,0 +1,96 @@
+@using SmartX.Shared.Models
+
+@* manual overrides + the undo stack. the stack list is shown top-first so the
+   first row is exactly what the Undo button will revert *@
+
+<div class="panel">
+    <h3>🎛️ Manual Override</h3>
+
+    <div class="row">
+        <select @bind="targetMac">
+            <option value="">Select actuator…</option>
+            @foreach (var a in Actuators)
+            {
+                <option value="@a.MacAddress">@a.Location (@(a.ActuatorOn ? "ON" : "OFF"))</option>
+            }
+        </select>
+        <select @bind="commandType">
+            @foreach (var t in DeviceCommands)
+            {
+                <option value="@t">@Label(t)</option>
+            }
+        </select>
+        <button class="btn" disabled="@(string.IsNullOrEmpty(targetMac))" @onclick="Send">Send</button>
+    </div>
+
+    <div class="row" style="margin-top:8px;">
+        <button class="btn danger" @onclick="() => OnIssue.InvokeAsync(new IssueCommandRequest(CommandType.ShutdownAllValves, null))">Shut down ALL valves</button>
+        <button class="btn secondary" disabled="@(History.UndoStack.Count == 0)" @onclick="() => OnUndo.InvokeAsync()">
+            ↩ Undo last (@History.UndoStack.Count)
+        </button>
+    </div>
+
+    @if (!string.IsNullOrEmpty(Message))
+    {
+        <p class="@(MessageOk ? "ok" : "bad")" style="margin-top:10px;">@Message</p>
+    }
+
+    <h4>Undo stack <span class="muted small">(top = next to undo)</span></h4>
+    @if (History.UndoStack.Count == 0)
+    {
+        <p class="muted small">Empty.</p>
+    }
+    else
+    {
+        <ol class="stack">
+            @foreach (var c in History.UndoStack.Take(6))
+            {
+                <li>@c.Description <span class="muted small">@c.IssuedAt.ToLocalTime().ToString("HH:mm:ss")</span></li>
+            }
+        </ol>
+    }
+
+    <h4>Command history</h4>
+    <ul class="log">
+        @foreach (var c in History.Log.Take(8))
+        {
+            <li class="@(c.Undone ? "undone" : "")">
+                <span class="tag">@c.Source</span> @c.Description
+                <span class="muted small">@c.IssuedAt.ToLocalTime().ToString("HH:mm:ss")</span>
+            </li>
+        }
+    </ul>
+</div>
+
+@code {
+    [Parameter] public List<DeviceView> Actuators { get; set; } = new();
+    [Parameter] public CommandHistoryResponse History { get; set; } = new(new List<DeviceCommand>(), new List<DeviceCommand>());
+    [Parameter] public string? Message { get; set; }
+    [Parameter] public bool MessageOk { get; set; } = true;
+    [Parameter] public EventCallback<IssueCommandRequest> OnIssue { get; set; }
+    [Parameter] public EventCallback OnUndo { get; set; }
+
+    private string targetMac = "";
+    private CommandType commandType = CommandType.PumpOn;
+
+    // everything except the broadcast one, that one has its own button
+    private static readonly CommandType[] DeviceCommands =
+    {
+        CommandType.PumpOn, CommandType.PumpOff, CommandType.RelayOn, CommandType.RelayOff,
+        CommandType.RelayToggle, CommandType.ValveOpen, CommandType.ValveClose
+    };
+
+    private static string Label(CommandType t) => t switch
+    {
+        CommandType.PumpOn => "Pump ON",
+        CommandType.PumpOff => "Pump OFF",
+        CommandType.RelayOn => "Relay ON",
+        CommandType.RelayOff => "Relay OFF",
+        CommandType.RelayToggle => "Relay TOGGLE",
+        CommandType.ValveOpen => "Valve OPEN",
+        CommandType.ValveClose => "Valve CLOSE",
+        _ => t.ToString()
+    };
+
+    private Task Send() => OnIssue.InvokeAsync(new IssueCommandRequest(commandType, targetMac));
+}

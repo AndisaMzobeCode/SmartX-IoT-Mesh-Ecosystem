@@ -1,0 +1,361 @@
+@page "/topology"
+@inject SmartXApiClient Api
+@implements IDisposable
+
+<h1>Network Topology &amp; Mesh Routing</h1>
+<p class="muted">
+    Live mesh graph modelling ESP-NOW / Thread multi-hop routing using <strong>Prim's &amp; Kruskal's MST</strong>,
+    <strong>BFS/DFS subnet traversal</strong>, and an <strong>AVL Self-Balancing Tree</strong> for historical telemetry range queries.
+</p>
+
+@if (!string.IsNullOrWhiteSpace(_error))
+{
+    <div class="banner">@_error</div>
+}
+
+@if (_snapshot is null)
+{
+    <div class="panel"><p class="muted">Loading mesh topology...</p></div>
+}
+else
+{
+    <!-- KPI Strip -->
+    <div class="stat-strip" style="margin-bottom:20px;">
+        <div class="stat">
+            <span>Mesh Vertices</span>
+            <strong>@_snapshot.Nodes.Count</strong>
+        </div>
+        <div class="stat">
+            <span>Online / Reachable</span>
+            <strong class="ok">@_snapshot.Nodes.Count(n => n.Online) / @_snapshot.BfsTraversal.VisitOrder.Count</strong>
+        </div>
+        <div class="stat">
+            <span>Prim MST Power</span>
+            <strong>@_snapshot.PrimMst.TotalPowerCostMw mW</strong>
+        </div>
+        <div class="stat">
+            <span>Kruskal MST Power</span>
+            <strong>@_snapshot.KruskalMst.TotalPowerCostMw mW</strong>
+        </div>
+        <div class="stat priority">
+            <span>Isolated / Down Nodes</span>
+            <strong>@_snapshot.PrimMst.DisconnectedMacs.Count</strong>
+        </div>
+    </div>
+
+    <div class="grid-2">
+        <!-- Interactive Mesh SVG Visualizer -->
+        <div class="panel">
+            <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+                <h2 style="margin:0;">Mesh Topology &amp; MST Backbone</h2>
+                <div class="row">
+                    <select @bind="_selectedMstAlgo">
+                        <option value="Prim">Highlight Prim's MST</option>
+                        <option value="Kruskal">Highlight Kruskal's MST</option>
+                    </select>
+                    <button class="btn secondary small" @onclick="ResetOutagesAsync">Heal All Nodes</button>
+                </div>
+            </div>
+
+            <svg viewBox="0 0 840 420" style="width:100%; height:360px; background:#091122; border-radius:12px; border:1px solid #223055;">
+                <!-- All Mesh Links -->
+                @foreach (var edge in _snapshot.AllLinks)
+                {
+                    var src = _snapshot.Nodes.FirstOrDefault(n => n.MacAddress == edge.SourceMac);
+                    var dst = _snapshot.Nodes.FirstOrDefault(n => n.MacAddress == edge.TargetMac);
+                    if (src is null || dst is null) continue;
+
+                    var inMst = IsEdgeInSelectedMst(edge);
+                    var inRoute = IsEdgeInTracedRoute(edge);
+                    var stroke = !edge.IsActive ? "#33415c" : inRoute ? "#ffb547" : inMst ? "#38e1c6" : "#2b3d66";
+                    var width = inRoute ? "4.5" : inMst ? "3.2" : "1.4";
+                    var dash = !edge.IsActive ? "5 5" : inMst || inRoute ? "" : "3 4";
+                    var midX = (src.X + dst.X) / 2;
+                    var midY = (src.Y + dst.Y) / 2;
+
+                    <line x1="@src.X" y1="@src.Y" x2="@dst.X" y2="@dst.Y"
+                          stroke="@stroke" stroke-width="@width" stroke-dasharray="@dash" />
+
+                    <g>
+                        <rect x="@(midX - 24)" y="@(midY - 10)" width="48" height="18" rx="4" fill="#0f1830" stroke="#223055" />
+                        <text x="@midX" y="@(midY + 3)" fill="#8f9ac2" font-size="10" text-anchor="middle">
+                            @($"{edge.PowerCostMw:F1}mW")
+                        </text>
+                    </g>
+                }
+
+                <!-- Vertices -->
+                @foreach (var node in _snapshot.Nodes)
+                {
+                    var isSelected = string.Equals(node.MacAddress, _selectedMac, StringComparison.OrdinalIgnoreCase);
+                    var fill = !node.Online ? "#ff5d7a" : node.IsGateway ? "#7c8bff" : isSelected ? "#ffb547" : "#38e1c6";
+
+                    <g style="cursor:pointer;" @onclick="() => SelectNodeAsync(node.MacAddress)">
+                        <circle cx="@node.X" cy="@node.Y" r="@(node.IsGateway ? 24 : 18)"
+                                fill="#0f1830" stroke="@fill" stroke-width="@(isSelected ? 4 : 3)" />
+                        <circle cx="@node.X" cy="@node.Y" r="7" fill="@fill" />
+                        <text x="@node.X" y="@(node.Y + 34)" fill="#eef2ff" font-size="11" font-weight="bold" text-anchor="middle">
+                            @node.Label
+                        </text>
+                        <text x="@node.X" y="@(node.Y + 47)" fill="#8f9ac2" font-size="10" text-anchor="middle">
+                            @node.MacAddress @(node.Online ? "" : "[OFFLINE]")
+                        </text>
+                    </g>
+                }
+            </svg>
+
+            <div class="row small muted" style="margin-top:10px; justify-content:space-between;">
+                <span><strong style="color:#38e1c6;">━━</strong> Active MST Backbone &nbsp; <strong style="color:#ffb547;">━━</strong> Traced MAC Route &nbsp; <strong style="color:#8f9ac2;">┄┄</strong> Redundant Mesh Link</span>
+                <span>Click any node to inspect route &amp; AVL history</span>
+            </div>
+        </div>
+
+        <!-- MAC Route Tracker & Self-Healing Outage Simulator -->
+        <div class="panel">
+            <h2>MAC Route Tracker &amp; Self-Healing Test</h2>
+            <div class="row" style="margin-bottom:12px;">
+                <select @bind="_selectedMac">
+                    @foreach (var node in _snapshot.Nodes.Where(n => !n.IsGateway))
+                    {
+                        <option value="@node.MacAddress">@node.MacAddress — @node.Label</option>
+                    }
+                </select>
+                <button class="btn" @onclick="TraceSelectedRouteAsync">Trace Route</button>
+                <button class="btn danger" @onclick="ToggleSelectedOutageAsync">Simulate Outage / Restore</button>
+            </div>
+
+            @if (_tracedRoute is not null)
+            {
+                <div class="sensor-card" style="margin-bottom:14px;">
+                    <h4>
+                        <span>Route for @_tracedRoute.SourceMac → Gateway</span>
+                        <span class="@(_tracedRoute.Reachable ? "tag-ok" : "tag-anomaly")">
+                            @(_tracedRoute.Reachable ? (_tracedRoute.IsMultiHop ? "SELF-HEALED MULTI-HOP" : "DIRECT LINK") : "UNREACHABLE")
+                        </span>
+                    </h4>
+                    <p class="small muted" style="margin:6px 0;">@_tracedRoute.StatusMessage</p>
+                    @if (_tracedRoute.HopPath.Count > 0)
+                    {
+                        <div style="font-family:monospace; background:#091122; padding:8px 10px; border-radius:8px; font-size:.85rem;">
+                            @string.Join("  ──▶  ", _tracedRoute.HopPath)
+                        </div>
+                    }
+                </div>
+            }
+
+            <h3 style="margin:14px 0 6px; font-size:1rem;">Graph Traversal &amp; Subnet Diagnostics</h3>
+            <div class="row" style="margin-bottom:8px;">
+                <select @bind="_selectedTraversalAlgo">
+                    <option value="BFS">Breadth-First Search (BFS — Shortest Hop)</option>
+                    <option value="DFS">Depth-First Search (DFS — Deep Branch)</option>
+                </select>
+            </div>
+            @{
+                var trav = _selectedTraversalAlgo == "DFS" ? _snapshot.DfsTraversal : _snapshot.BfsTraversal;
+            }
+            <p class="small muted" style="margin:4px 0;">
+                <strong>Visit Order (@trav.Algorithm):</strong> @string.Join(" → ", trav.VisitOrder)
+            </p>
+            <p class="small" style="margin:4px 0;">
+                <strong>Offline / Unreachable Nodes:</strong>
+                @if (trav.UnreachableMacs.Count == 0)
+                {
+                    <span class="ok">None (100% mesh connectivity)</span>
+                }
+                else
+                {
+                    <span class="bad">@string.Join(", ", trav.UnreachableMacs)</span>
+                }
+            </p>
+        </div>
+    </div>
+
+    <!-- AVL Tree Historical Telemetry Range Query -->
+    <div class="panel">
+        <h2>Historical Telemetry Range Query (AVL Self-Balancing Tree)</h2>
+        <p class="small muted">
+            Queries timestamp-indexed readings in <strong>O(log n + k)</strong> time without scanning unorganised lists.
+        </p>
+
+        <div class="row" style="margin-bottom:14px;">
+            <div>
+                <label>Target Sensor</label>
+                <select @bind="_selectedSensorId">
+                    @foreach (var node in _snapshot.Nodes.Where(n => !n.IsGateway))
+                    {
+                        <option value="@node.SensorId">@node.Label (@node.MacAddress)</option>
+                    }
+                </select>
+            </div>
+            <div>
+                <label>From (Local Time)</label>
+                <input type="datetime-local" @bind="_fromLocal" />
+            </div>
+            <div>
+                <label>To (Local Time)</label>
+                <input type="datetime-local" @bind="_toLocal" />
+            </div>
+            <div style="align-self:end;">
+                <button class="btn" @onclick="QueryAvlHistoryAsync">Query AVL Tree</button>
+            </div>
+        </div>
+
+        @if (_historyResult is not null)
+        {
+            <div class="stat-strip" style="margin-bottom:14px;">
+                <div class="stat">
+                    <span>Total Readings in AVL Tree</span>
+                    <strong>@_historyResult.TotalTreeNodes</strong>
+                </div>
+                <div class="stat">
+                    <span>Balanced Tree Height</span>
+                    <strong>@_historyResult.TreeHeight</strong>
+                </div>
+                <div class="stat">
+                    <span>AVL Rotations Performed</span>
+                    <strong>@_historyResult.AvlRotations</strong>
+                </div>
+                <div class="stat">
+                    <span>Records Matched in Range</span>
+                    <strong class="ok">@_historyResult.Points.Count</strong>
+                </div>
+            </div>
+
+            <div style="max-height:240px; overflow-y:auto;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Timestamp (Local)</th>
+                            <th>Timestamp (UTC)</th>
+                            <th>Telemetry Value</th>
+                            <th>Unit</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var pt in _historyResult.Points.TakeLast(50).Reverse())
+                        {
+                            <tr>
+                                <td>@pt.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")</td>
+                                <td class="muted">@pt.Timestamp.ToString("HH:mm:ss 'UTC'")</td>
+                                <td><strong>@pt.Value</strong></td>
+                                <td class="muted">@pt.Unit</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </div>
+}
+
+@code {
+    private TopologySnapshot? _snapshot;
+    private NodeRouteResponse? _tracedRoute;
+    private HistoricalRangeResponse? _historyResult;
+    private string _selectedMac = "AA:BB:CC:00:00:05";
+    private string _selectedSensorId = "";
+    private string _selectedMstAlgo = "Prim";
+    private string _selectedTraversalAlgo = "BFS";
+    private DateTime _fromLocal = DateTime.Now.AddHours(-2);
+    private DateTime _toLocal = DateTime.Now;
+    private string? _error;
+    private CancellationTokenSource? _cts;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await RefreshAsync();
+        if (_snapshot is not null)
+        {
+            var firstSensor = _snapshot.Nodes.FirstOrDefault(n => !n.IsGateway);
+            if (firstSensor is not null)
+            {
+                _selectedMac = firstSensor.MacAddress;
+                _selectedSensorId = firstSensor.SensorId;
+            }
+            await TraceSelectedRouteAsync();
+            await QueryAvlHistoryAsync();
+        }
+    }
+
+    private async Task RefreshAsync()
+    {
+        try
+        {
+            _error = null;
+            _snapshot = await Api.GetTopologyAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = $"Failed to load mesh topology: {ex.Message}";
+        }
+    }
+
+    private async Task SelectNodeAsync(string mac)
+    {
+        if (string.Equals(mac, MeshTopologyServiceConstants.GatewayMac, StringComparison.OrdinalIgnoreCase)) return;
+        _selectedMac = mac;
+        var node = _snapshot?.Nodes.FirstOrDefault(n => string.Equals(n.MacAddress, mac, StringComparison.OrdinalIgnoreCase));
+        if (node is not null) _selectedSensorId = node.SensorId;
+        await TraceSelectedRouteAsync();
+        await QueryAvlHistoryAsync();
+    }
+
+    private async Task TraceSelectedRouteAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_selectedMac)) return;
+        _tracedRoute = await Api.TraceNodeRouteAsync(_selectedMac);
+    }
+
+    private async Task ToggleSelectedOutageAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_selectedMac)) return;
+        _snapshot = await Api.ToggleNodeOutageAsync(_selectedMac);
+        await TraceSelectedRouteAsync();
+    }
+
+    private async Task ResetOutagesAsync()
+    {
+        _snapshot = await Api.ResetOutagesAsync();
+        await TraceSelectedRouteAsync();
+    }
+
+    private async Task QueryAvlHistoryAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_selectedSensorId)) return;
+        var fromOffset = new DateTimeOffset(_fromLocal).ToUniversalTime();
+        var toOffset = new DateTimeOffset(_toLocal).ToUniversalTime();
+        _historyResult = await Api.GetTelemetryRangeAsync(_selectedSensorId, fromOffset, toOffset);
+    }
+
+    private bool IsEdgeInSelectedMst(MeshEdgeView edge)
+    {
+        if (_snapshot is null) return false;
+        var list = _selectedMstAlgo == "Kruskal" ? _snapshot.KruskalMst.Edges : _snapshot.PrimMst.Edges;
+        return list.Any(e => SameEndpoints(e, edge));
+    }
+
+    private bool IsEdgeInTracedRoute(MeshEdgeView edge)
+    {
+        if (_tracedRoute is null || _tracedRoute.HopPath.Count < 2) return false;
+        for (var i = 0; i < _tracedRoute.HopPath.Count - 1; i++)
+        {
+            var a = _tracedRoute.HopPath[i];
+            var b = _tracedRoute.HopPath[i + 1];
+            if ((string.Equals(edge.SourceMac, a, StringComparison.OrdinalIgnoreCase) && string.Equals(edge.TargetMac, b, StringComparison.OrdinalIgnoreCase)) ||
+                (string.Equals(edge.SourceMac, b, StringComparison.OrdinalIgnoreCase) && string.Equals(edge.TargetMac, a, StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool SameEndpoints(MeshEdgeView a, MeshEdgeView b)
+        => (string.Equals(a.SourceMac, b.SourceMac, StringComparison.OrdinalIgnoreCase) && string.Equals(a.TargetMac, b.TargetMac, StringComparison.OrdinalIgnoreCase)) ||
+           (string.Equals(a.SourceMac, b.TargetMac, StringComparison.OrdinalIgnoreCase) && string.Equals(a.TargetMac, b.SourceMac, StringComparison.OrdinalIgnoreCase));
+
+    public void Dispose() => _cts?.Cancel();
+
+    private static class MeshTopologyServiceConstants
+    {
+        public const string GatewayMac = "AA:BB:CC:00:00:00";
+    }
+}

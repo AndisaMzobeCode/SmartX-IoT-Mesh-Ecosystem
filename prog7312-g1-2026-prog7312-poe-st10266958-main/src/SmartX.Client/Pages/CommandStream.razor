@@ -1,0 +1,351 @@
+@page "/stream"
+@implements IDisposable
+@inject SmartXApiClient Api
+@inject SessionState State
+
+<h1>Real-Time Command Stream &amp; History</h1>
+
+@if (apiError is not null)
+{
+    <div class="banner bad">⚠ @apiError</div>
+}
+
+@if (Snapshot is null)
+{
+    <p class="muted">Connecting to the Smart-X API…</p>
+}
+else
+{
+    <PipelineMonitor Stats="Snapshot.Stats"
+                     OnCritical="SendCriticalAsync"
+                     OnNormal="SendNormalAsync"
+                     OnBurst="BurstAsync" />
+
+    <div class="grid-2">
+        <InsightsPanel Insights="Snapshot.Insights"
+                       OnApply="ApplySuggestionAsync"
+                       OnHighlight="HighlightAsync" />
+
+        <CommandConsole Actuators="Snapshot.Actuators"
+                        History="Snapshot.Commands"
+                        Message="State.LastCommandMessage"
+                        MessageOk="State.LastCommandOk"
+                        OnIssue="IssueAsync"
+                        OnUndo="UndoAsync" />
+    </div>
+
+    <div class="panel">
+        <h3>🔎 Devices</h3>
+
+        <div class="row filters">
+            <input type="text" placeholder="Search name, MAC, zone or category…"
+                   value="@State.SearchText" @oninput="OnSearchInput" />
+
+            <select @bind="State.CategoryFilter" @bind:after="RefreshAsync">
+                <option value="all">All categories</option>
+                <option value="Environmental">Environmental</option>
+                <option value="PowerConsumption">Power consumption</option>
+                <option value="Actuator">Actuators</option>
+            </select>
+
+            <select @bind="State.AlertFilter" @bind:after="RefreshAsync">
+                <option value="all">Any alert state</option>
+                <option value="any">Has active alert</option>
+                <option value="critical">Critical</option>
+                <option value="warning">Warning</option>
+                <option value="offline">Offline</option>
+                <option value="none">Healthy</option>
+            </select>
+
+            <button class="btn secondary" @onclick="ClearFilters">Clear</button>
+        </div>
+
+        <p class="muted small">Showing @Snapshot.Devices.Count device(s). Glowing cards are flagged by the suggestion engine.</p>
+
+        <div class="device-grid">
+            @foreach (var d in Snapshot.Devices)
+            {
+                <div class="device @(d.Suggested ? "suggested" : "") alert-@(d.AlertLevel?.ToString().ToLower() ?? "none")">
+                    <div class="device-head">
+                        <strong>@d.Location</strong>
+                        <span class="pill @(d.Online ? "on" : "off")">@StatusText(d)</span>
+                    </div>
+                    <div class="muted small">@d.MacAddress · @d.Category</div>
+                    <div class="device-value">@ValueText(d)</div>
+                    <div class="muted small">last seen @(d.LastSeen?.ToLocalTime().ToString("HH:mm:ss") ?? "-")</div>
+
+                    @if (d.AlertLevel is not null)
+                    {
+                        <div class="alert-badge @d.AlertLevel.ToString()!.ToLower()">@d.ActiveAlertCount active alert(s)</div>
+                    }
+
+                    <div class="row" style="margin-top:8px;">
+                        @if (d.Category != SensorCategory.Actuator)
+                        {
+                            <button class="btn small secondary" @onclick="() => SelectAsync(d)">Timeline</button>
+                        }
+                        else
+                        {
+                            <button class="btn small" @onclick="() => IssueAsync(new IssueCommandRequest(d.ActuatorOn ? CommandType.PumpOff : CommandType.PumpOn, d.MacAddress))">
+                                Turn @(d.ActuatorOn ? "OFF" : "ON")
+                            </button>
+                        }
+                    </div>
+                </div>
+            }
+        </div>
+    </div>
+
+    @if (State.SelectedSensorId is not null)
+    {
+        <div class="panel">
+            <h3>📈 Timeline - @State.SelectedLabel</h3>
+            <TimelineChart Points="State.LastTimeline" Label="@State.SelectedLabel" Threshold="selectedThreshold" />
+        </div>
+    }
+
+    <div class="panel">
+        <h3>🚨 Active alerts</h3>
+        @if (Snapshot.ActiveAlerts.Count == 0)
+        {
+            <p class="muted">No active faults.</p>
+        }
+        else
+        {
+            <ul class="log">
+                @foreach (var a in Snapshot.ActiveAlerts)
+                {
+                    <li><span class="tag @a.Severity.ToString().ToLower()">@a.Severity</span> <strong>@a.Location</strong> - @a.Message
+                        <span class="muted small">since @a.RaisedAt.ToLocalTime().ToString("HH:mm:ss")</span></li>
+                }
+            </ul>
+        }
+
+        <h4>Recently raised</h4>
+        <ul class="log">
+            @foreach (var a in Snapshot.RecentAlerts.Take(8))
+            {
+                <li class="@(a.ResolvedAt is not null ? "undone" : "")">
+                    @a.RaisedAt.ToLocalTime().ToString("HH:mm:ss") · @a.Kind · @a.Location
+                    @if (a.ResolvedAt is not null) { <span class="muted small">(resolved)</span> }
+                </li>
+            }
+        </ul>
+    </div>
+}
+
+@code {
+    private readonly CancellationTokenSource pollCts = new();
+    private CancellationTokenSource? searchDebounce;
+    private string? apiError;
+    private bool refreshing;
+    private double? selectedThreshold;
+
+    // comes from SessionState, so coming back to this page shows the last data instantly
+    private StreamSnapshot? Snapshot => State.LastSnapshot;
+
+    protected override void OnInitialized()
+    {
+        _ = PollAsync(pollCts.Token);
+    }
+
+    private async Task PollAsync(CancellationToken ct)
+    {
+        try
+        {
+            await RefreshAsync();
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(1500));
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                await RefreshAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // page was left, stop quietly
+        }
+    }
+
+    private async Task RefreshAsync()
+    {
+        if (refreshing || pollCts.IsCancellationRequested) return;
+        refreshing = true;
+
+        try
+        {
+            State.LastSnapshot = await Api.GetSnapshotAsync(State.SearchText, State.CategoryFilter, State.AlertFilter, pollCts.Token);
+            apiError = null;
+
+            if (State.SelectedSensorId is not null)
+            {
+                var timeline = await Api.GetTimelineAsync(State.SelectedSensorId, 120, pollCts.Token);
+                State.LastTimeline = timeline?.Points ?? new List<TimelinePoint>();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            // API restarting or down: keep showing the last data and just say so
+            apiError = "Cannot reach the Smart-X API, retrying…";
+        }
+        finally
+        {
+            refreshing = false;
+        }
+
+        if (!pollCts.IsCancellationRequested) await InvokeAsync(StateHasChanged);
+    }
+
+    // ---------- search ----------
+
+    private void OnSearchInput(ChangeEventArgs e)
+    {
+        State.SearchText = e.Value?.ToString() ?? "";
+
+        searchDebounce?.Cancel();
+        searchDebounce = new CancellationTokenSource();
+        _ = DebouncedSearchAsync(searchDebounce.Token);
+    }
+
+    private async Task DebouncedSearchAsync(CancellationToken ct)
+    {
+        try
+        {
+            // filter quickly...
+            await Task.Delay(300, ct);
+            await RefreshAsync();
+
+            // ...but only tell the suggestion engine once the operator has stopped typing
+            await Task.Delay(700, ct);
+            if (State.SearchText.Trim().Length >= 2)
+            {
+                await Api.LogSearchAsync(State.SearchText, ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // they kept typing
+        }
+        catch (Exception)
+        {
+            // search logging is best effort
+        }
+    }
+
+    private async Task ClearFilters()
+    {
+        State.SearchText = "";
+        State.CategoryFilter = "all";
+        State.AlertFilter = "all";
+        await RefreshAsync();
+    }
+
+    // ---------- commands ----------
+
+    private async Task IssueAsync(IssueCommandRequest request)
+    {
+        var result = await Api.IssueCommandAsync(request);
+        State.LastCommandMessage = result?.Message ?? "No response from the API.";
+        State.LastCommandOk = result?.Success ?? false;
+        await RefreshAsync();
+    }
+
+    private async Task UndoAsync()
+    {
+        var result = await Api.UndoCommandAsync();
+        State.LastCommandMessage = result?.Message ?? "No response from the API.";
+        State.LastCommandOk = result?.Success ?? false;
+        await RefreshAsync();
+    }
+
+    private async Task ApplySuggestionAsync(Suggestion s)
+    {
+        if (s.Command is null) return;
+        await IssueAsync(new IssueCommandRequest(s.Command.Value, s.CommandMac, FromSuggestion: true));
+    }
+
+    private async Task HighlightAsync(Suggestion s)
+    {
+        State.SearchText = s.SearchTerm ?? s.TargetMac ?? "";
+        await RefreshAsync();
+    }
+
+    // ---------- timeline ----------
+
+    private async Task SelectAsync(DeviceView d)
+    {
+        State.SelectedSensorId = d.SensorId;
+        State.SelectedLabel = d.Location;
+        selectedThreshold = d.Category switch
+        {
+            SensorCategory.Environmental => 20,
+            SensorCategory.PowerConsumption => 800,
+            _ => null
+        };
+        await RefreshAsync();
+    }
+
+    // ---------- pipeline test buttons (these hit the same endpoint a device uses) ----------
+
+    private async Task SendCriticalAsync()
+    {
+        var target = Snapshot?.Devices.FirstOrDefault(d => d.Category != SensorCategory.Actuator);
+        if (target is null)
+        {
+            State.LastCommandMessage = "No sensor visible to send from, clear the filters first.";
+            State.LastCommandOk = false;
+            return;
+        }
+
+        var packet = target.Category == SensorCategory.Environmental
+            ? new DevicePacket(target.MacAddress, "SoilMoisture", 9.0, TelemetryUnit.Percent)
+            : new DevicePacket(target.MacAddress, "PowerDraw", 1200, TelemetryUnit.Watts);
+
+        var result = await Api.SendPacketAsync(packet);
+        State.LastCommandMessage = $"Critical packet sent for {target.Location}: lane = {result?.Lane ?? "rejected"}.";
+        State.LastCommandOk = result?.Queued ?? false;
+        await RefreshAsync();
+    }
+
+    private async Task SendNormalAsync()
+    {
+        var target = Snapshot?.Devices.FirstOrDefault(d => d.Category == SensorCategory.Environmental);
+        if (target is null) return;
+
+        var result = await Api.SendPacketAsync(new DevicePacket(target.MacAddress, "SoilMoisture", 60, TelemetryUnit.Percent));
+        State.LastCommandMessage = $"Normal packet sent for {target.Location}: lane = {result?.Lane ?? "rejected"}.";
+        State.LastCommandOk = result?.Queued ?? false;
+        await RefreshAsync();
+    }
+
+    private async Task BurstAsync()
+    {
+        await Api.RunBurstTestAsync(200);
+        State.LastCommandMessage = "Burst sent: 200 normal packets then 1 critical. Watch it jump the queue in the table above.";
+        State.LastCommandOk = true;
+        await RefreshAsync();
+    }
+
+    // ---------- display helpers ----------
+
+    private static string StatusText(DeviceView d) => d.Online ? "ONLINE" : d.LastSeen is null ? "AWAITING DATA" : "OFFLINE";
+
+    private static string ValueText(DeviceView d) => d.Category switch
+    {
+        SensorCategory.Actuator => d.ActuatorOn ? "ON" : "OFF",
+        SensorCategory.Environmental => d.LastValue is null ? "-" : $"{d.LastValue:F1} %",
+        SensorCategory.PowerConsumption => d.LastValue is null ? "-" : $"{d.LastValue:F0} W",
+        _ => d.LastValue?.ToString("F1") ?? "-"
+    };
+
+    public void Dispose()
+    {
+        // stop polling and any pending search timer when the user navigates away.
+        // the data itself stays in SessionState
+        pollCts.Cancel();
+        searchDebounce?.Cancel();
+    }
+}
