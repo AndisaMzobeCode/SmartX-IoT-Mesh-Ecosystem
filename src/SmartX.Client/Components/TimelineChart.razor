@@ -1,0 +1,50 @@
+@using SmartX.Shared.Models
+
+@* simple SVG line chart. the points come from the API already sorted by time
+   (SortedDictionary on the backend) so we just plot them left to right *@
+
+<div class="timeline">
+    @if (Points.Count < 2)
+    {
+        <p class="muted">Not enough readings yet for @Label.</p>
+    }
+    else
+    {
+        var min = Points.Min(p => p.Value);
+        var max = Points.Max(p => p.Value);
+        if (Math.Abs(max - min) < 0.0001) { max = min + 1; }
+
+        var t0 = Points[0].Timestamp;
+        var span = Math.Max((Points[^1].Timestamp - t0).TotalSeconds, 1);
+
+        var coords = Points.Select(p =>
+        {
+            var x = 8 + (p.Timestamp - t0).TotalSeconds / span * (Width - 16);
+            var y = Height - 8 - (p.Value - min) / (max - min) * (Height - 16);
+            return $"{x:F1},{y:F1}";
+        });
+
+        <svg viewBox="0 0 @Width @Height" preserveAspectRatio="none" class="timeline-svg">
+            @if (Threshold is { } th && th >= min && th <= max)
+            {
+                var ty = Height - 8 - (th - min) / (max - min) * (Height - 16);
+                <line x1="0" x2="@Width" y1="@ty.ToString("F1")" y2="@ty.ToString("F1")" class="threshold" />
+            }
+            <polyline points="@string.Join(" ", coords)" class="line" />
+        </svg>
+        <div class="timeline-axis">
+            <span>@Points[0].Timestamp.ToLocalTime().ToString("HH:mm:ss")</span>
+            <span>min @min.ToString("F1") / max @max.ToString("F1")</span>
+            <span>@Points[^1].Timestamp.ToLocalTime().ToString("HH:mm:ss")</span>
+        </div>
+    }
+</div>
+
+@code {
+    [Parameter] public List<TimelinePoint> Points { get; set; } = new();
+    [Parameter] public string Label { get; set; } = "this device";
+    [Parameter] public double? Threshold { get; set; }
+
+    private const int Width = 600;
+    private const int Height = 140;
+}

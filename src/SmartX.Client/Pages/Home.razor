@@ -1,0 +1,34 @@
+@page "/"
+
+<h1>Smart-X Mesh Gateway</h1>
+<p style="color:var(--muted); max-width:640px;">
+    Select an architectural pillar below. <strong>Sensor Data Ingestion &amp; Telemetry</strong> (Part 1),
+    <strong>Real-Time Command Stream &amp; History</strong> (Part 2), and <strong>Network Topology &amp; Mesh Routing</strong> (Part 3) are fully live.
+</p>
+
+<div class="tile-grid">
+    <div class="tile enabled" @onclick="GoIngestion">
+        <span class="pill on">ENABLED</span>
+        <h3>📡 Sensor Data Ingestion &amp; Telemetry</h3>
+        <p>Register ESP32 nodes, simulate multi-typed telemetry, attach config/log files, and watch the live engagement dashboard.</p>
+    </div>
+
+    <div class="tile enabled" @onclick="GoStream">
+        <span class="pill on">ENABLED</span>
+        <h3>📶 Real-Time Command Stream &amp; History</h3>
+        <p>Live device queue, priority alerts, manual override commands with undo, and automated suggested actions.</p>
+    </div>
+
+    <div class="tile enabled" @onclick="GoTopology">
+        <span class="pill on">ENABLED</span>
+        <h3>🕸️ Network Topology &amp; Mesh Routing</h3>
+        <p>Visual mesh graph, Prim's and Kruskal's MST power routing, BFS/DFS traversal, and AVL historical range queries.</p>
+    </div>
+</div>
+
+@code {
+    [Microsoft.AspNetCore.Components.Inject] private Microsoft.AspNetCore.Components.NavigationManager Nav { get; set; } = default!;
+    private void GoIngestion() => Nav.NavigateTo("/ingestion");
+    private void GoStream() => Nav.NavigateTo("/stream");
+    private void GoTopology() => Nav.NavigateTo("/topology");
+}

@@ -1,0 +1,52 @@
+@using SmartX.Shared.Models
+
+@* "Suggested Actions / Automated Insights" - what the PatternEngine, the
+   trend predictor and the fault list came up with, best first *@
+
+<div class="panel insights">
+    <h3>🤖 Suggested Actions <span class="muted small">(Automated Insights)</span></h3>
+    <p class="muted small">
+        Learned @Insights.LearnedPatternCount pattern(s) from @Insights.ObservedActionCount observed action(s).
+    </p>
+
+    @if (Insights.Suggestions.Count == 0)
+    {
+        <p class="muted">All quiet. Suggestions appear when a fault is active, a trend is heading for a limit, or a learned pattern matches.</p>
+    }
+
+    @foreach (var s in Insights.Suggestions)
+    {
+        <div class="suggestion kind-@s.Kind.ToString().ToLower()">
+            <div>
+                <span class="tag">@KindLabel(s.Kind)</span>
+                <strong>@s.Title</strong>
+                <div class="muted small">@s.Reason</div>
+            </div>
+            <div class="suggestion-actions">
+                @if (s.Command is not null)
+                {
+                    <button class="btn small" @onclick="() => OnApply.InvokeAsync(s)">Apply</button>
+                }
+                @if (s.SearchTerm is not null || s.TargetMac is not null)
+                {
+                    <button class="btn small secondary" @onclick="() => OnHighlight.InvokeAsync(s)">Show device</button>
+                }
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    [Parameter] public InsightsResponse Insights { get; set; } = new(new List<Suggestion>(), 0, 0);
+    [Parameter] public EventCallback<Suggestion> OnApply { get; set; }
+    [Parameter] public EventCallback<Suggestion> OnHighlight { get; set; }
+
+    private static string KindLabel(SuggestionKind kind) => kind switch
+    {
+        SuggestionKind.LearnedPattern => "LEARNED",
+        SuggestionKind.PredictedBreach => "PREDICTED",
+        SuggestionKind.ActiveFault => "FAULT",
+        SuggestionKind.Connectivity => "OFFLINE",
+        _ => kind.ToString()
+    };
+}

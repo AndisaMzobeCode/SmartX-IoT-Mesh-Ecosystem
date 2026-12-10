@@ -1,0 +1,217 @@
+@page "/dashboard"
+@implements IDisposable
+@inject SmartXApiClient Api
+
+<h1>Engagement Dashboard</h1>
+<p style="color:var(--muted); max-width:680px;">
+    Live "Signal Health Ring" and per-sensor sparklines refresh every 2 seconds via
+    asynchronous polling of the gateway API. Streaks build while the mesh stays anomaly-free;
+    a spike or a disconnect breaks the streak and pulses the affected sensor card red.
+</p>
+
+<div class="panel">
+    <div class="ring-wrap">
+        <svg width="140" height="140" viewBox="0 0 140 140">
+            <circle cx="70" cy="70" r="60" stroke="#223055" stroke-width="12" fill="none" />
+            <circle cx="70" cy="70" r="60" stroke="@RingColor" stroke-width="12" fill="none"
+                    stroke-linecap="round"
+                    stroke-dasharray="@RingCircumference"
+                    stroke-dashoffset="@RingOffset"
+                    transform="rotate(-90 70 70)" />
+            <text x="70" y="66" text-anchor="middle" font-size="22" fill="var(--text)" font-weight="700">@HealthPercentText</text>
+            <text x="70" y="86" text-anchor="middle" font-size="11" fill="var(--muted)">Mesh Health</text>
+        </svg>
+
+        <div>
+            <p class="streak-badge @StreakClass" style="font-size:1.05rem; margin:0 0 4px;">🏅 @(summary?.StreakBadge ?? "Unranked")</p>
+            <p style="margin:0; color:var(--muted);">Clean streak: <strong style="color:var(--text);">@(summary?.ActiveStreakTicks ?? 0)</strong> ticks</p>
+            <p style="margin:4px 0 0; color:var(--muted);">Anomaly events tracked: <strong style="color:var(--text);">@(summary?.AnomalyCount24h ?? 0)</strong></p>
+            <p style="margin:4px 0 0; color:var(--muted);">Sensors online: <strong style="color:var(--text);">@(summary?.TotalSensors ?? 0)</strong></p>
+        </div>
+    </div>
+</div>
+
+<div class="panel">
+    <h2>Live Sensor Feed</h2>
+    @if (sensors is null)
+    {
+        <p>Loading…</p>
+    }
+    else
+    {
+        @foreach (var sensor in sensors)
+        {
+            histories.TryGetValue(sensor.Id, out var history);
+            var isAnomalous = history?.IsAnomalous ?? false;
+            <div class="sensor-card @(isAnomalous ? "anomalous" : "")">
+                <h4>
+                    <span>@sensor.Location <span class="badge @CategoryClass(sensor.Category)">@sensor.Category</span></span>
+                    @if (isAnomalous)
+                    {
+                        <span class="tag-anomaly">⚠ SPIKE / DISCONNECT — z=@history!.LastZScore</span>
+                    }
+                    else
+                    {
+                        <span class="tag-ok">● stable</span>
+                    }
+                </h4>
+                @if (history is not null && history.RecentReadings.Count > 1)
+                {
+                    <svg class="spark" viewBox="0 0 300 60" preserveAspectRatio="none">
+                        <polyline class="@(isAnomalous ? "anomalous-line" : "")" points="@BuildSparklinePoints(history.RecentReadings)" />
+                    </svg>
+                }
+                <div style="display:flex; justify-content:space-between; color:var(--muted); font-size:.78rem;">
+                    <span>@(history?.RawBatchCount ?? 0) raw batches · @(history?.RawBatchTotalSamples ?? 0) samples ingested</span>
+                    <button class="secondary" style="padding:4px 10px; font-size:.75rem;" @onclick="() => FlagSensor(sensor.Id)">Flag anomaly</button>
+                </div>
+            </div>
+        }
+    }
+</div>
+
+<div class="panel">
+    <h2>Crew Log — Reported Issues</h2>
+    <EditForm Model="@issueForm" OnValidSubmit="SubmitIssueAsync">
+        <div class="form-grid">
+            <div>
+                <label>Sensor</label>
+                <select @bind="issueForm.SensorId">
+                    @if (sensors is not null)
+                    {
+                        @foreach (var s in sensors)
+                        {
+                            <option value="@s.Id">@s.Id — @s.Location</option>
+                        }
+                    }
+                </select>
+            </div>
+            <div>
+                <label>Severity</label>
+                <select @bind="issueForm.Severity">
+                    <option value="@IssueSeverity.Info">Info</option>
+                    <option value="@IssueSeverity.Warning">Warning</option>
+                    <option value="@IssueSeverity.Critical">Critical</option>
+                </select>
+            </div>
+            <div style="grid-column: 1 / -1;">
+                <label>Note</label>
+                <textarea @bind="issueForm.Note" rows="2" placeholder="Describe what you noticed…"></textarea>
+            </div>
+        </div>
+        <div style="margin-top:14px;">
+            <button type="submit">Log Issue</button>
+        </div>
+    </EditForm>
+
+    <ul class="issue-feed">
+        @if (issues is not null)
+        {
+            @foreach (var issue in issues)
+            {
+                <li>
+                    <span class="severity-@issue.Severity">[@issue.Severity]</span>
+                    @issue.Note
+                    <span style="color:var(--muted); float:right;">@issue.SensorId &middot; @issue.ReportedAt.ToLocalTime().ToString("HH:mm:ss")</span>
+                </li>
+            }
+        }
+    </ul>
+</div>
+
+@code {
+    private List<SensorProfile>? sensors;
+    private readonly Dictionary<string, SensorHistoryResponse> histories = new();
+    private EngagementSummary? summary;
+    private List<IssueReport>? issues;
+    private System.Threading.Timer? pollTimer;
+
+    private IssueFormModel issueForm = new();
+
+    private const double RingRadius = 60;
+    private double RingCircumference => 2 * Math.PI * RingRadius;
+    private double HealthFraction => (summary?.SystemHealthPercent ?? 100) / 100.0;
+    private double RingOffset => RingCircumference * (1 - HealthFraction);
+    private string HealthPercentText => $"{Math.Round(summary?.SystemHealthPercent ?? 100)}%";
+    private string RingColor => HealthFraction >= 0.85 ? "#38e1c6" : HealthFraction >= 0.6 ? "#ffb547" : "#ff5d7a";
+
+    private string StreakClass => (summary?.StreakBadge ?? "").ToLowerInvariant() switch
+    {
+        var s when s.StartsWith("gold") => "gold",
+        var s when s.StartsWith("silver") => "silver",
+        var s when s.StartsWith("bronze") => "bronze",
+        _ => "unranked"
+    };
+
+    protected override async Task OnInitializedAsync()
+    {
+        await RefreshAllAsync();
+        pollTimer = new System.Threading.Timer(async _ => await InvokeAsync(RefreshAllAsync), null, 2000, 2000);
+    }
+
+    private async Task RefreshAllAsync()
+    {
+        sensors = await Api.GetSensorsAsync();
+        summary = await Api.GetEngagementSummaryAsync();
+        issues = await Api.GetIssuesAsync();
+
+        if (sensors is not null)
+        {
+            foreach (var sensor in sensors)
+            {
+                var history = await Api.GetHistoryAsync(sensor.Id);
+                if (history is not null) histories[sensor.Id] = history;
+            }
+        }
+
+        StateHasChanged();
+    }
+
+    private async Task FlagSensor(string sensorId)
+    {
+        await Api.ReportIssueAsync(sensorId, "Manually flagged from live feed.", IssueSeverity.Warning);
+        issues = await Api.GetIssuesAsync();
+    }
+
+    private async Task SubmitIssueAsync()
+    {
+        if (string.IsNullOrWhiteSpace(issueForm.SensorId) || string.IsNullOrWhiteSpace(issueForm.Note)) return;
+        await Api.ReportIssueAsync(issueForm.SensorId, issueForm.Note, issueForm.Severity);
+        issueForm = new IssueFormModel { SensorId = issueForm.SensorId };
+        issues = await Api.GetIssuesAsync();
+    }
+
+    private static string BuildSparklinePoints(List<SensorReading> readings)
+    {
+        if (readings.Count == 0) return "";
+        var min = readings.Min(r => r.Value);
+        var max = readings.Max(r => r.Value);
+        var range = Math.Max(max - min, 0.01);
+        var stepX = 300.0 / Math.Max(readings.Count - 1, 1);
+
+        var points = readings.Select((r, i) =>
+        {
+            var x = i * stepX;
+            var y = 55 - ((r.Value - min) / range) * 50;
+            return $"{x:F1},{y:F1}";
+        });
+
+        return string.Join(" ", points);
+    }
+
+    private static string CategoryClass(SensorCategory category) => category switch
+    {
+        SensorCategory.Environmental => "env",
+        SensorCategory.PowerConsumption => "power",
+        _ => "actuator"
+    };
+
+    public void Dispose() => pollTimer?.Dispose();
+
+    private class IssueFormModel
+    {
+        public string SensorId { get; set; } = "";
+        public string Note { get; set; } = "";
+        public IssueSeverity Severity { get; set; } = IssueSeverity.Info;
+    }
+}

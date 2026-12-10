@@ -1,5 +1,21 @@
+## .NET
 bin/
 obj/
+out/
+*.user
+*.suo
 .vs/
-node_modules/
-.env
+.vscode/*
+!.vscode/extensions.json
+
+## Uploads (runtime data, never commit device files)
+src/SmartX.Api/Uploads/*
+!src/SmartX.Api/Uploads/.gitkeep
+
+## OS
+.DS_Store
+Thumbs.db
+
+## Build artefacts
+publish/
+*.pdb
